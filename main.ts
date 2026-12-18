@@ -57,8 +57,23 @@ function inspectPng(buf) {
       const w = buf.readUInt32BE(pos + 8);
       const h = buf.readUInt32BE(pos + 12);
       assertOk(w === WANT_W && h === WANT_H, "dimensions " + w + "x" + h + " != 1024x1024");
+      // IHDR tail: bit depth, colour type, compression, filter, interlace.
+      // Reject header combos no PNG decoder can display, even at 1024x1024.
+      const bitDepth = buf[pos + 16];
+      const colourType = buf[pos + 17];
+      const legalDepths = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
+      assertOk(
+        (legalDepths[colourType] ?? []).includes(bitDepth),
+        "illegal IHDR bit depth " + bitDepth + " for colour type " + colourType,
+      );
+      assertOk(buf[pos + 18] === 0, "IHDR compression method must be 0");
+      assertOk(buf[pos + 19] === 0, "IHDR filter method must be 0");
+      assertOk(buf[pos + 20] === 0 || buf[pos + 20] === 1, "IHDR interlace must be 0 or 1");
       seenIhdr = true;
+    } else {
+      assertOk(kind !== "IHDR", "duplicate IHDR chunk");
     }
+    if (kind === "IEND") assertOk(len === 0, "IEND length must be 0, got " + len);
 
     pos = next;
     if (kind === "IEND") {
@@ -77,8 +92,28 @@ const bytes = fs.readFileSync(pngPath);
 inspectPng(bytes);
 
 fs.mkdirSync(path.dirname(outPath), { recursive: true });
-fs.writeFileSync(outPath, bytes);
-fs.chmodSync(outPath, 0o644);
+// Write via a same-directory temp file + rename so a crash mid-write can
+// never leave a truncated entry.png behind; rename within one directory
+// is atomic and the final file still lands byte-identical at 0644.
+const tmpPath = outPath + ".tmp-" + process.pid;
+try {
+  const fd = fs.openSync(tmpPath, "w", 0o644);
+  try {
+    fs.writeFileSync(fd, bytes);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.chmodSync(tmpPath, 0o644);
+  fs.renameSync(tmpPath, outPath);
+} catch (err) {
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // temp file may not exist if the failure happened before creation
+  }
+  throw err;
+}
 
 const back = fs.readFileSync(outPath);
 assertOk(back.equals(bytes), "read-back mismatch");
